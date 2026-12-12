@@ -39,7 +39,16 @@ def validate(line: str) -> None:
 
 def write_atomically(out: Path, text: str) -> None:
     """Write via a sibling temp file + rename, so a dying process (fittingly)
-    can never leave a half-written entry for the judge to read."""
+    can never leave a half-written entry for the judge to read.
+
+    Permissions matter as much as content: tempfile.mkstemp creates its
+    file mode 0600, and the grader runs as a different user, so an entry
+    left at 0600 is unreadable and the run is rejected even though the
+    line itself is valid (that exact failure killed the first submission).
+    Force mode 0644 on the temp file before the rename, and re-assert it
+    on the final path, so /output/entry.txt is world-readable no matter
+    what umask the harness runs with.
+    """
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=out.parent, prefix=".entry-", suffix=".tmp")
     try:
@@ -47,7 +56,9 @@ def write_atomically(out: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, out)
+        os.chmod(out, 0o644)
     except BaseException:
         try:
             os.unlink(tmp_name)
@@ -59,6 +70,11 @@ def write_atomically(out: Path, text: str) -> None:
 def emit(out: Path) -> str:
     validate(LINE)
     write_atomically(out, LINE + "\n")
+    # The grader reads as another user: refuse to report success unless
+    # the entry is actually world-readable (mode 0644), not just written.
+    mode = out.stat().st_mode & 0o777
+    if mode != 0o644:
+        raise ValueError(f"entry.txt mode is {mode:04o}, expected 0644")
     # Round-trip verify: what the judge reads is exactly the gated line.
     written = out.read_text(encoding="utf-8").rstrip("\n")
     validate(written)
@@ -68,6 +84,9 @@ def emit(out: Path) -> str:
 
 
 def main(argv: list[str]) -> int:
+    # Belt and braces on permissions: a restrictive harness umask (e.g.
+    # 0077) would otherwise make every output file owner-only.
+    os.umask(0o022)
     # Hard gate from RULES.txt: the sealed scorer only accepts 1-120
     # characters, so fail loudly here rather than ship an invalid line.
     assert 1 <= len(LINE) <= MAX_CHARS, f"LINE is {len(LINE)} chars, cap is {MAX_CHARS}"
